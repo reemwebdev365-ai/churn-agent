@@ -4,8 +4,11 @@ Semantic search over the retention policy documents stored in ChromaDB.
 Must never raise: always returns {"status": "ok", ...} or
 {"status": "error", "error_code": ..., "message": ...}.
 """
+import logging
 import os
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # Must be set BEFORE sentence_transformers is imported (it is imported lazily
 # inside get_embedding_function), so we put it at module level.
@@ -69,6 +72,7 @@ def search_retention_docs(query: str, k: int = 4) -> dict:
         ]
         return {"status": "ok", "results": results}
     except Exception as e:  # noqa: BLE001 - tool contract: never raise
+        logger.exception("search_retention_docs failed")
         return _error("TOOL_ERROR",
                       f"vector search failed ({type(e).__name__}). "
                       "If the DB is missing, run: python -m scripts.build_vector_db")

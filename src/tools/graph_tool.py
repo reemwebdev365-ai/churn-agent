@@ -49,7 +49,7 @@ def _error(code, message, **extra):
 
 
 def _run_query(cypher, name):
-    uri = os.getenv("NEO4J_URI", "bolt://localhost:7687")
+    uri = os.getenv("NEO4J_URI", "bolt://127.0.0.1:7687")
     user = os.getenv("NEO4J_USER", "neo4j")
     password = os.getenv("NEO4J_PASSWORD", "churn_password")
     driver = GraphDatabase.driver(

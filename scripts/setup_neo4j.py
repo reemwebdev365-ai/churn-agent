@@ -15,7 +15,7 @@ LABELS = ["Segment", "Plan", "Offer", "Condition"]
 
 
 def get_driver():
-    uri = os.getenv("NEO4J_URI", "bolt://localhost:7687")
+    uri = os.getenv("NEO4J_URI", "bolt://127.0.0.1:7687")
     user = os.getenv("NEO4J_USER", "neo4j")
     password = os.getenv("NEO4J_PASSWORD", "churn_password")
     return GraphDatabase.driver(uri, auth=(user, password), connection_timeout=5)

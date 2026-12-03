@@ -1,18 +1,15 @@
-# """search_retention_docs - owner: Yustina 1. See project.docx section 5.
-# Must never raise: always return {"status": "ok", ...} or {"status": "error", "error_code": ..., "message": ...}."""
-
-
-# def search_retention_docs(query: str, k: int = 4) -> dict:
-#     return {"status": "error", "error_code": "TOOL_ERROR", "message": "not implemented yet"}
-
-
 """search_retention_docs - owner: Youstina 1. See project plan, section 5.2.
 
 Semantic search over the retention policy documents stored in ChromaDB.
 Must never raise: always returns {"status": "ok", ...} or
 {"status": "error", "error_code": ..., "message": ...}.
 """
+import os
 from pathlib import Path
+
+# Must be set BEFORE sentence_transformers is imported (it is imported lazily
+# inside get_embedding_function), so we put it at module level.
+os.environ.setdefault("USE_HUB_KERNELS", "NO")
 
 # Paths come from __file__, not from the current working directory.
 ROOT = Path(__file__).resolve().parent.parent.parent

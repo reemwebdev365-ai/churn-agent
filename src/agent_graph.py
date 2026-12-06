@@ -152,6 +152,9 @@ def _dump(obj) -> str:
 def _ok_results(state) -> list:
     return [r for r in state.get("tool_results", []) if r["output"].get("status") == "ok"]
 
+def _is_ollama() -> bool:
+    return os.getenv("LLM_PROVIDER", "groq").strip().lower() == "ollama"
+
 
 # ==========================================================================
 # 3) LLM factory (Groq). Tests inject a fake LLM instead.
@@ -568,6 +571,16 @@ def _guided_final(state, iteration, results, arabic, llm, finish):
 # ==========================================================================
 # 7) The graph
 # ==========================================================================
+def _missing_followup_hint(results: list) -> Optional[str]:
+    idx = [i for i, r in enumerate(results) if r["tool"] == "predict_churn" and r["output"].get("status") == "ok"]
+    if not idx: return None
+    out = results[idx[-1]]["output"]
+    after = {r["tool"] for r in results[idx[-1] + 1:]}
+    steps = []
+    if "query_graph" not in after and out.get("plan"): steps.append("call query_graph(query_type=offers_for_plan, name=" + str(out["plan"]) + ")")
+    if "search_retention_docs" not in after: steps.append("call search_retention_docs for offer details and communication guidelines")
+    return ("[SYSTEM REMINDER] Do not write the final answer yet. First " + " AND ".join(steps) + ". Call the tool(s) now.") if steps else None
+
 def build_graph(llm):
     """Compile the LangGraph workflow around a chat model (real ChatGroq or a fake)."""
     llm_with_tools = llm.bind_tools(ALL_TOOLS)
@@ -636,6 +649,12 @@ def build_graph(llm):
             return _finish(state, iteration, text, ACTION_FINAL,
                            reasoning=f"{kind}; gave a safe final answer",
                            extra={"malformed_retries": retries})
+
+        if _is_ollama() and not ai.tool_calls and iteration < MAX_ITERATIONS - 1:
+            fh = _missing_followup_hint(results)
+            if fh:
+                ai2, pr2 = _call_llm(llm_with_tools, [_system_message(state)] + list(messages) + [HumanMessage(content=fh)])
+                if pr2 is None and ai2 is not None: ai = ai2
 
         extra = {"malformed_retries": retries}
 

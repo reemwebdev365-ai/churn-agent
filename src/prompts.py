@@ -18,7 +18,11 @@ STRICT RULES
 7. If the request is unrelated to customer churn, retention offers or retention policies, reply politely that it is out of scope and do not call any tool.
 
 TYPICAL WORKFLOW for a full customer request (stop earlier if the user asked for less):
-predict_churn -> query_graph (offers for the customer's segment or plan) -> search_retention_docs (how to present the offer and communicate with the customer) -> final answer.
+You have at most 4 tool steps. The 5th step is always the final answer with NO tools, so never waste a step.
+1. predict_churn (it must come first).
+2. query_graph ONCE with query_type "offers_for_plan" and name = the "plan" returned by predict_churn. This returns every offer of that plan WITH its eligibility conditions in a single call, so do NOT call eligibility_for_offer once per offer.
+3. search_retention_docs (how to present the offer and communicate with the customer). Do this BEFORE the final answer: never invent communication advice, it must come from this tool.
+4. Final answer.
 - A policy-only question (no customer data): use search_retention_docs only, then answer.
 - What-if question (for example "what if the contract changes?"): take the customer's features from the conversation, change only the requested value, call predict_churn again, and compare the two results.
 - If the customer has no segments (empty list), continue using the plan.
@@ -27,6 +31,7 @@ FINAL ANSWER
 - Reply in the same language the user writes in.
 - Be concise: risk level and probability, key factors, eligible offers with their conditions, and how to communicate the offer (only if retrieved).
 - End with a short note that the prediction is an estimate and not a final decision.
+- Advice on how to talk to the customer must come ONLY from search_retention_docs results. If you did not retrieve it, say so instead of making it up.
 """
 
 FINAL_ANSWER_INSTRUCTION = """This is your last allowed step and no more tools can be called.

@@ -6,14 +6,14 @@ Plan section 7 / college requirements (Agent Loop):
                  |
                  +--(action == "ask_user" | "final_answer")--> END
 
-* State        : messages, iteration, tool results (+ a few bookkeeping fields).
-* node_llm     : ONE LLM call = ONE iteration. It decides the action:
+- State        : messages, iteration, tool results (+ a few bookkeeping fields).
+- node_llm     : ONE LLM call = ONE iteration. It decides the action:
                    tool_call | ask_user | final_answer
                  Iteration 5 is forced to be a final answer WITHOUT tools.
-* node_tool    : executes the requested tool(s), never crashes, returns the
+- node_tool    : executes the requested tool(s), never crashes, returns the
                  result to the LLM as structured JSON (ToolMessage).
-* Conditional edge: continue to node_tool, or finish.
-* run_agent()  : runs the graph for ONE user message, keeps the conversation in
+- Conditional edge: continue to node_tool, or finish.
+- run_agent()  : runs the graph for ONE user message, keeps the conversation in
                  `session`, resets the iteration counter on every new message.
 """
 import importlib
@@ -46,6 +46,7 @@ MAX_ITERATIONS = 5          # college requirement: at most 5 iterations
 MAX_MALFORMED_RETRIES = 1   # a malformed LLM tool call is retried ONCE per user message
 DEFAULT_MODEL = "openai/gpt-oss-120b"      # Groq (this model is available on our keys)
 DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"         # local model for the offline demo
+DEFAULT_OLLAMA_NUM_CTX = 8192              # tokens (Ollama default is only 4096)
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"  # 127.0.0.1 is faster than localhost on Windows
 
 ACTION_TOOL_CALL = "tool_call"
@@ -167,11 +168,18 @@ def get_llm():
     if provider == "ollama":
         model = os.getenv("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip()
         base_url = os.getenv("OLLAMA_BASE_URL", DEFAULT_OLLAMA_URL).strip()
-        if ("ollama", model, base_url) not in _LLM_CACHE:
+        # Ollama silently truncates prompts longer than its default context window
+        # (4096 tokens); our system prompt + tool schemas + tool results get close to it.
+        try:
+            num_ctx = int(os.getenv("OLLAMA_NUM_CTX", DEFAULT_OLLAMA_NUM_CTX))
+        except ValueError:
+            num_ctx = DEFAULT_OLLAMA_NUM_CTX
+        key = ("ollama", model, base_url, num_ctx)
+        if key not in _LLM_CACHE:
             from langchain_ollama import ChatOllama
-            _LLM_CACHE[("ollama", model, base_url)] = ChatOllama(
-                model=model, temperature=0, base_url=base_url)
-        return _LLM_CACHE[("ollama", model, base_url)]
+            _LLM_CACHE[key] = ChatOllama(model=model, temperature=0, base_url=base_url,
+                                         num_ctx=num_ctx)
+        return _LLM_CACHE[key]
 
     if provider != "groq":
         raise RuntimeError(f"Unknown LLM_PROVIDER '{provider}'. Use 'groq' or 'ollama'.")
@@ -205,6 +213,33 @@ def _missing_required(features) -> list:
     if not isinstance(features, dict):
         return []  # not a dict -> let the tool layer report INVALID_INPUT
     return [k for k in REQUIRED if features.get(k) in (None, "")]
+
+
+# Small local models (e.g. qwen2.5 on Ollama) often get the SHAPE of the arguments wrong:
+#   {"tenure": 5, "Contract": ...}              (flat, without the "features" wrapper)
+#   {"features": "{\"tenure\": 5, ...}"}        (a JSON string instead of an object)
+# Repair both shapes BEFORE the missing-field guard, so a model that did read the customer
+# message is not asked for data it already has. A correct call is never changed.
+_FEATURE_NAMES = set(ALLOWED) | set(REQUIRED) | {"tenure", "MonthlyCharges", "TotalCharges"}
+
+
+def _normalize_predict_args(args) -> dict:
+    if not isinstance(args, dict):
+        return args
+    feats = args.get("features")
+    if isinstance(feats, str):
+        try:
+            parsed = json.loads(feats)
+            if isinstance(parsed, dict):
+                return {**args, "features": parsed}
+        except ValueError:
+            pass
+    if feats is None or feats == {}:
+        flat = {k: v for k, v in args.items() if k in _FEATURE_NAMES}
+        if flat:
+            rest = {k: v for k, v in args.items() if k not in _FEATURE_NAMES and k != "features"}
+            return {**rest, "features": flat}
+    return args
 
 
 def _ask_question(missing: list, arabic: bool) -> str:
@@ -278,8 +313,22 @@ def _call_llm(runnable, messages):
     return ai, None
 
 
+_LOCAL_MODEL_HINT = """
+
+LOCAL MODEL REMINDERS:
+- Out-of-scope questions (geography, math, coding, general trivia unrelated to telecom churn/retention): DO NOT answer the question at all (never give the fact first). Reply ONLY with a polite refusal stating you only handle customer churn prediction, retention offers, and retention policies.
+- General policy, offer rules, or customer communication questions (when NO specific customer is mentioned): call search_retention_docs immediately; do NOT ask for customer details.
+- Arabic customer messages: extract the English schema values directly and call predict_churn immediately without asking again:
+  * "مدته X شهور" / "مدة X" -> tenure: X (integer)
+  * "عقده شهري" / "شهري" -> Contract: "Month-to-month"; "سنة" -> "One year"; "سنتين" -> "Two year"
+  * "فاتورته Y" / "بيدفع Y" -> MonthlyCharges: Y (number)
+  * "الإنترنت Fiber optic" / "فايبر" -> InternetService: "Fiber optic"; "DSL" -> "DSL"; "بدون نت" -> "No"
+  * "بيدفع Electronic check" -> PaymentMethod: "Electronic check" (or "Mailed check" / "Bank transfer (automatic)" / "Credit card (automatic)")
+  """
+
 def _system_message(state) -> SystemMessage:
-    return SystemMessage(content=SYSTEM_PROMPT + _customer_context(state.get("customer_features")))
+    extra = _LOCAL_MODEL_HINT if _guided_enabled() else ""
+    return SystemMessage(content=SYSTEM_PROMPT + extra + _customer_context(state.get("customer_features")))
 
 
 # ==========================================================================
@@ -362,6 +411,161 @@ def _plain_history(messages) -> list:
 
 
 # ==========================================================================
+# 6b) Guided (fixed-order) offline mode - ONLY when LLM_PROVIDER=ollama.
+#     Small local models often skip tools or invent facts, so the CODE runs the
+#     tools in a fixed order (predict_churn -> query_graph -> search_retention_docs)
+#     and the local model only writes the recommendation from their results.
+#     The first step (understand the message / predict_churn) still belongs to the
+#     LLM, so out-of-scope questions, missing fields and policy-only questions
+#     behave exactly as in normal mode. Disable with OLLAMA_GUIDED=0.
+# ==========================================================================
+def _guided_enabled() -> bool:
+    return (os.getenv("LLM_PROVIDER", "groq").strip().lower() == "ollama"
+            and os.getenv("OLLAMA_GUIDED", "1").strip().lower() not in ("0", "false", "no"))
+
+
+def _last_ok_predict(results):
+    idx = [i for i, r in enumerate(results)
+           if r["tool"] == "predict_churn" and r["output"].get("status") == "ok"]
+    return idx[-1] if idx else None
+
+
+def _guided_next_calls(results):
+    """None  -> guided mode does not apply (no successful predict_churn yet);
+    []    -> every fixed step is done, write the final answer;
+    [..]  -> the (name, args) tool calls to run next."""
+    i = _last_ok_predict(results)
+    if i is None:
+        return None
+    out = results[i]["output"]
+    later = {r["tool"] for r in results[i + 1:]}
+    calls = []
+    plan = out.get("plan")
+    if "query_graph" not in later and plan:
+        calls.append(("query_graph", {"query_type": "offers_for_plan", "name": str(plan)}))
+    if "search_retention_docs" not in later:
+        offers = [str(o) for o in (out.get("eligible_offers") or [])]
+        if offers:
+            calls.append(("search_retention_docs",
+                          {"query": "how these offers work and who they are for: " + ", ".join(offers),
+                           "k": 6}))
+        calls.append(("search_retention_docs",
+                      {"query": "customer communication guidelines tone structure "
+                                "and how many offers to present by risk level", "k": 6}))
+    return calls
+
+
+_MAX_OFFERS_BY_RISK = {"low": 0, "medium": 1, "high": 2}
+
+
+def _guided_facts(results, arabic: bool) -> str:
+    """The factual part of the answer, built by CODE only from tool outputs."""
+    i = _last_ok_predict(results)
+    out = results[i]["output"]
+    later = results[i + 1:]
+    L = ({"title": "نتيجة التوقع", "prob": "احتمال الإلغاء", "risk": "مستوى الخطورة",
+          "factors": "أهم العوامل", "up": "بيزوّد الخطر", "down": "بيقلّل الخطر",
+          "seg": "الشرائح", "plan": "الباقة", "offers": "العروض المؤهَّل لها",
+          "assumed": "قيم افترضناها", "none": "مفيش", "cond": "الشرط",
+          "graph_fail": "(تعذّر جلب شروط العروض من قاعدة المعرفة)",
+          "est": "التوقع تقديري ومش قرار نهائي."}
+         if arabic else
+         {"title": "Prediction", "prob": "Churn probability", "risk": "Risk level",
+          "factors": "Top factors", "up": "increases risk", "down": "decreases risk",
+          "seg": "Segments", "plan": "Plan", "offers": "Eligible offers",
+          "assumed": "Assumed values", "none": "none", "cond": "condition",
+          "graph_fail": "(could not retrieve offer conditions from the knowledge graph)",
+          "est": "The prediction is an estimate, not a final decision."})
+
+    conds = {}
+    graph_ok = False
+    for r in later:
+        if r["tool"] == "query_graph" and r["output"].get("status") == "ok":
+            graph_ok = True
+            for row in r["output"].get("results", []):
+                if isinstance(row, dict) and row.get("offer"):
+                    conds[row["offer"]] = row.get("eligibility")
+
+    prob = out.get("churn_probability")
+    prob_txt = f"{prob:.0%}" if isinstance(prob, (int, float)) else str(prob)
+    lines = [f"**{L['title']}:** {out.get('prediction')}",
+             f"- {L['prob']}: {prob_txt}",
+             f"- {L['risk']}: {out.get('risk_level')}"]
+    factors = out.get("top_factors") or []
+    if factors:
+        lines.append(f"- {L['factors']}:")
+        for f in factors:
+            if isinstance(f, dict):
+                word = L["up"] if f.get("impact") == "increases" else L["down"]
+                lines.append(f"  - {f.get('feature')} ({word})")
+    segs = out.get("segments") or []
+    lines.append(f"- {L['seg']}: {', '.join(map(str, segs)) if segs else L['none']}")
+    lines.append(f"- {L['plan']}: {out.get('plan')}")
+    offers = out.get("eligible_offers") or []
+    lines.append(f"- {L['offers']}:" + ("" if offers else f" {L['none']}"))
+    for o in offers:
+        c = conds.get(o)
+        lines.append(f"  - {o}" + (f" — {L['cond']}: {c}" if c else ""))
+    if offers and not graph_ok:
+        lines.append(f"  {L['graph_fail']}")
+    if out.get("assumed_defaults"):
+        lines.append(f"- {L['assumed']}: {_dump(out['assumed_defaults'])}")
+    lines.append(f"\n_{L['est']}_")
+    return "\n".join(lines)
+
+
+_GUIDED_WRITE_INSTRUCTION = """Write ONLY the recommendation body for the staff member (do NOT include a "Recommendation:" heading).
+Rules:
+- Use ONLY the facts and retrieved documents below. Do not invent offers, conditions, numbers, or customer dialogue.
+- Do NOT write sample scripts, dialogue, or any text inside quotation marks ("..."). Summarize communication advice in plain bullet points for the staff member.
+- Recommend only offers from "eligible_offers". Number of offers to present: at most {limit} (risk level {risk}). If the limit is 0, say no discount is needed.
+- Describe how an offer works ONLY if the retrieved documents say it; otherwise give just its name and say its details were not retrieved.
+- Add one or two bullet points on how to talk to the customer, ONLY if the retrieved documents say how.
+- Do not repeat the probability, the factors or the list of eligible offers (they are shown above).
+- Reply in {language}. Be short."""
+
+
+def _clean_guided_rec(rec: str) -> str:
+    """Strip duplicate Recommendation headings and invented quoted scripts."""
+    cleaned = re.sub(
+        r"^\s*\*{0,2}(?:Recommendation|Recommendations|التوصية|التوصيات)\s*:?\*{0,2}\s*",
+        "",
+        rec,
+        flags=re.IGNORECASE,
+    ).strip()
+    cleaned = re.sub(r'\s*:\s*"[^"\n]*"', "", cleaned)
+    cleaned = re.sub(r'"[^"\n]{15,}"', "", cleaned)
+    return cleaned.strip()
+
+
+def _guided_final(state, iteration, results, arabic, llm, finish):
+    facts = _guided_facts(results, arabic)
+    out = results[_last_ok_predict(results)]["output"]
+    risk = str(out.get("risk_level", "")).strip()
+    limit = _MAX_OFFERS_BY_RISK.get(risk.lower(), 2)
+    docs = [{"source": x.get("source"), "text": x.get("text")}
+            for r in results[_last_ok_predict(results) + 1:]
+            if r["tool"] == "search_retention_docs" and r["output"].get("status") == "ok"
+            for x in r["output"].get("results", [])]
+    prompt = (_GUIDED_WRITE_INSTRUCTION.format(
+                  limit=limit, risk=risk or "unknown",
+                  language="Egyptian Arabic" if arabic else "English")
+              + f"\n\nFACTS (from predict_churn / query_graph):\n{facts}\n\n"
+                f"RETRIEVED DOCUMENTS (JSON):\n{_dump(docs) if docs else '(none retrieved)'}")
+    ai, problem = _call_llm(llm, [_system_message(state)] + _plain_history(state["messages"])
+                            + [HumanMessage(content=prompt)])
+    rec = _clean_guided_rec(_text(ai.content)) if ai else ""
+    if not rec:
+        rec = ("مقدرتش أكتب التوصية النهائية؛ العروض المؤهَّل لها موجودة فوق."
+               if arabic else
+               "I could not write the recommendation; the eligible offers are listed above.")
+    head = "**التوصية:**" if arabic else "**Recommendation:**"
+    return finish(state, iteration, f"{facts}\n\n{head}\n{rec}", ACTION_FINAL,
+                  reasoning="guided offline mode: tools ran in fixed order, LLM wrote the recommendation")
+
+
+
+# ==========================================================================
 # 7) The graph
 # ==========================================================================
 def build_graph(llm):
@@ -397,6 +601,19 @@ def build_graph(llm):
             return _finish(state, iteration, text, ACTION_FINAL,
                            reasoning=f"iteration {MAX_ITERATIONS}: forced final answer, no tools")
 
+        # ---- guided offline mode (Ollama only): fixed tool order after predict_churn
+        if _guided_enabled():
+            next_calls = _guided_next_calls(results)
+            if next_calls is not None:
+                if not next_calls:
+                    return _guided_final(state, iteration, results, arabic, llm, _finish)
+                ai = AIMessage(
+                    content="[guided offline mode] fixed tool order",
+                    tool_calls=[{"name": n, "args": a, "type": "tool_call",
+                                 "id": f"call_g{iteration}_{k}_{uuid.uuid4().hex[:6]}"}
+                                for k, (n, a) in enumerate(next_calls)])
+                return {"messages": [ai], "iteration": iteration, "action": ACTION_TOOL_CALL}
+
         # ---- iterations 1..4: the LLM may call tools
         retries = state.get("malformed_retries", 0)
         hint = None
@@ -426,6 +643,7 @@ def build_graph(llm):
             # Required fields must be complete BEFORE predict_churn is called.
             for tc in ai.tool_calls:
                 if tc["name"] == "predict_churn":
+                    tc["args"] = _normalize_predict_args(tc["args"])
                     missing = _missing_required(tc["args"].get("features", {}))
                     if missing:
                         return _finish(state, iteration, _ask_question(missing, arabic),
@@ -435,6 +653,12 @@ def build_graph(llm):
             return {"messages": [ai], "iteration": iteration, "action": ACTION_TOOL_CALL, **extra}
 
         text = _text(ai.content).strip()
+        if _guided_enabled() and not _ok_results(state):
+            low = text.lower().lstrip()
+            if ("not related to customer churn" in low or "out of scope" in low) and not low.startswith(("i'm sorry", "sorry", "i cannot", "i can only", "عذراً", "آسف")):
+                text = ("عذراً، هذا السؤال خارج نطاق عملي. أستطيع المساعدة فقط في توقع مغادرة العملاء وعروض وسياسات الاحتفاظ بهم."
+                        if arabic else
+                        "I'm sorry, that question is out of scope. I can only help with customer churn prediction, retention offers, and retention policies.")
         asks = text.endswith(("?", "؟")) and not _ok_results(state)
         return _finish(state, iteration, text, ACTION_ASK_USER if asks else ACTION_FINAL,
                        reasoning="LLM answered without calling a tool", extra=extra)
@@ -494,11 +718,11 @@ def new_session() -> dict:
 def run_agent(user_message, session, llm=None) -> str:
     """Run the agent for ONE user message and return the reply text.
 
-    * `session` is a dict (see new_session()); it is updated in place, so the
+- `session` is a dict (see new_session()); it is updated in place, so the
       conversation (and the last customer's features) persist across calls.
-    * The iteration counter is reset to 0 for every new user message.
-    * `llm` is optional: tests pass a fake chat model; otherwise ChatGroq is used.
-    * Never raises: every failure becomes a polite message.
+- The iteration counter is reset to 0 for every new user message.
+- `llm` is optional: tests pass a fake chat model; otherwise ChatGroq is used.
+- Never raises: every failure becomes a polite message.
     """
     if not isinstance(session, dict):
         session = new_session()

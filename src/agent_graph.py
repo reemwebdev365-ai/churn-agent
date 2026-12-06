@@ -44,7 +44,9 @@ log = logging.getLogger("churn_agent")
 
 MAX_ITERATIONS = 5          # college requirement: at most 5 iterations
 MAX_MALFORMED_RETRIES = 1   # a malformed LLM tool call is retried ONCE per user message
-DEFAULT_MODEL = "llama-3.3-70b-versatile"
+DEFAULT_MODEL = "openai/gpt-oss-120b"      # Groq (this model is available on our keys)
+DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"         # local model for the offline demo
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"  # 127.0.0.1 is faster than localhost on Windows
 
 ACTION_TOOL_CALL = "tool_call"
 ACTION_ASK_USER = "ask_user"
@@ -157,7 +159,23 @@ _LLM_CACHE = {}
 
 
 def get_llm():
-    """ChatGroq, temperature=0, model from LLM_MODEL in .env (plan section 8)."""
+    """Chat model, temperature=0. LLM_PROVIDER in .env chooses it (plan section 8):
+      groq   (default) -> ChatGroq,   model = LLM_MODEL
+      ollama           -> ChatOllama, model = OLLAMA_MODEL (offline demo, no internet)"""
+    provider = os.getenv("LLM_PROVIDER", "groq").strip().lower()
+
+    if provider == "ollama":
+        model = os.getenv("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip()
+        base_url = os.getenv("OLLAMA_BASE_URL", DEFAULT_OLLAMA_URL).strip()
+        if ("ollama", model, base_url) not in _LLM_CACHE:
+            from langchain_ollama import ChatOllama
+            _LLM_CACHE[("ollama", model, base_url)] = ChatOllama(
+                model=model, temperature=0, base_url=base_url)
+        return _LLM_CACHE[("ollama", model, base_url)]
+
+    if provider != "groq":
+        raise RuntimeError(f"Unknown LLM_PROVIDER '{provider}'. Use 'groq' or 'ollama'.")
+
     key = os.getenv("GROQ_API_KEY", "").strip()
     if not key or key == "your_key_here":
         raise RuntimeError("GROQ_API_KEY is not set. Copy .env.example to .env and put "

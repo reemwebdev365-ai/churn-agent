@@ -531,7 +531,79 @@ def _guided_next_calls(results):
 _MAX_OFFERS_BY_RISK = {"low": 0, "medium": 1, "high": 2}
 
 
-def _guided_facts(results, arabic: bool) -> str:
+# ---- deterministic first step for the guided mode (small local models are weak here)
+_SCOPE_WORDS = ("churn", "customer", "client", "offer", "retention", "retain", "plan", "contract",
+                "tenure", "discount", "segment", "policy", "policies", "risk", "monthly",
+                "عميل", "عرض", "عروض", "عقد", "اشتراك", "باقة", "خصم", "إلغاء", "الغاء",
+                "يسيب", "هيسيب", "فاتورة", "فاتورته", "احتفاظ", "سياسة", "شريحة")
+
+
+def _first_message(state) -> bool:
+    return not state.get("customer_features") and not any(
+        isinstance(m, AIMessage) for m in state["messages"])
+
+
+def _extract_customer(text: str) -> dict:
+    """Fields the user wrote: tenure, MonthlyCharges + the categorical ones."""
+    t = (text or "").lower()
+    f = _extract_partial(t)
+    m = (re.search(r"(\d+)\s*(?:months?|شهور|شهرا|أشهر|اشهر|شهر)\b", t)
+         or re.search(r"tenure\D{0,12}(\d+)", t))
+    if m and 0 <= int(m.group(1)) <= 72:
+        f["tenure"] = int(m.group(1))
+    m = (re.search(r"(?:monthly\s*charges?|فاتورت?[هة]?|bill|charges?)\D{0,15}?(\d+(?:\.\d+)?)", t)
+         or re.search(r"(\d+(?:\.\d+)?)\s*(?:monthly|per month|a month|/month|في الشهر)", t))
+    if m and float(m.group(1)) > 0:
+        f["MonthlyCharges"] = float(m.group(1))
+    return f
+
+
+def _guided_first_step(state, iteration, arabic, finish):
+    """Out-of-scope refusal and customer-description parsing done by CODE, not by the model.
+    Returns a node_llm update, or None (the LLM handles the message)."""
+    if not _first_message(state):
+        return None
+    text = _last_user_text(state["messages"])
+    if not any(w in text.lower() for w in _SCOPE_WORDS):
+        msg = ("ده خارج نطاق شغلي: أنا بساعد في خطر إلغاء العملاء وعروض الاحتفاظ بيهم وسياساتها بس."
+               if arabic else
+               "That is outside my scope: I only help with customer churn risk, retention "
+               "offers and retention policies.")
+        return finish(state, iteration, msg, ACTION_FINAL,
+                      reasoning="guided mode: no churn-related word, polite refusal")
+    found = _extract_customer(text)
+    if len(found) < 2:                 # not a customer description (e.g. a policy question)
+        return None
+    missing = _missing_required(found)
+    if missing:
+        return finish(state, iteration, _ask_question(missing, arabic), ACTION_ASK_USER,
+                      reasoning=f"guided mode: missing required fields {missing}")
+    ai = AIMessage(content="[guided offline mode] all required fields found in the message",
+                   tool_calls=[{"name": "predict_churn", "args": {"features": found},
+                                "type": "tool_call",
+                                "id": f"call_g{iteration}_p_{uuid.uuid4().hex[:6]}"}])
+    return {"messages": [ai], "iteration": iteration, "action": ACTION_TOOL_CALL}
+
+
+def _previous_prediction(state):
+    """(features, output) of the prediction BEFORE the current one (what-if), or None."""
+    pending, preds = {}, []
+    for m in state["messages"]:
+        if isinstance(m, AIMessage):
+            for tc in m.tool_calls:
+                if tc["name"] == "predict_churn":
+                    pending[tc["id"]] = (tc["args"] or {}).get("features", {})
+        elif isinstance(m, ToolMessage) and m.name == "predict_churn":
+            try:
+                out = json.loads(m.content)
+            except ValueError:
+                continue
+            if out.get("status") == "ok":
+                preds.append((pending.get(m.tool_call_id, {}), out))
+    return preds[-2] if len(preds) >= 2 else None
+
+
+def _guided_facts(results, arabic: bool, prev=None) -> str:
     """The factual part of the answer, built by CODE only from tool outputs."""
     i = _last_ok_predict(results)
     out = results[i]["output"]
@@ -564,6 +636,15 @@ def _guided_facts(results, arabic: bool) -> str:
     lines = [f"**{L['title']}:** {out.get('prediction')}",
              f"- {L['prob']}: {prob_txt}",
              f"- {L['risk']}: {out.get('risk_level')}"]
+    if prev:
+        pf, po = prev
+        cf = results[i]["input"].get("features", {}) if isinstance(results[i]["input"], dict) else {}
+        pp = po.get("churn_probability")
+        lines.insert(0, ("**قبل ← بعد:** " if arabic else "**Before → After:** ")
+                     + f"{pp:.0%} ({po.get('risk_level')}) → {prob_txt} ({out.get('risk_level')})")
+        changed = [f"{k}: {pf.get(k)} → {cf.get(k)}" for k in cf if pf.get(k) != cf.get(k)]
+        if changed:
+            lines.insert(1, ("**اللي اتغيّر:** " if arabic else "**What changed:** ") + "; ".join(changed))
     factors = out.get("top_factors") or []
     if factors:
         lines.append(f"- {L['factors']}:")
@@ -612,7 +693,7 @@ def _clean_guided_rec(rec: str) -> str:
 
 
 def _guided_final(state, iteration, results, arabic, llm, finish):
-    facts = _guided_facts(results, arabic)
+    facts = _guided_facts(results, arabic, _previous_prediction(state))
     out = results[_last_ok_predict(results)]["output"]
     risk = str(out.get("risk_level", "")).strip()
     limit = _MAX_OFFERS_BY_RISK.get(risk.lower(), 2)
@@ -686,6 +767,10 @@ def build_graph(llm):
 
         # ---- guided offline mode (Ollama only): fixed tool order after predict_churn
         if _guided_enabled():
+            if not results:
+                first = _guided_first_step(state, iteration, arabic, _finish)
+                if first is not None:
+                    return first
             next_calls = _guided_next_calls(results)
             if next_calls is not None:
                 if not next_calls:

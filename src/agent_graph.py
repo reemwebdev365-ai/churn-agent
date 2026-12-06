@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -181,7 +182,8 @@ def get_llm():
         if key not in _LLM_CACHE:
             from langchain_ollama import ChatOllama
             _LLM_CACHE[key] = ChatOllama(model=model, temperature=0, base_url=base_url,
-                                         num_ctx=num_ctx)
+                                         num_ctx=num_ctx,
+                                         keep_alive=os.getenv("OLLAMA_KEEP_ALIVE", "30m"))
         return _LLM_CACHE[key]
 
     if provider != "groq":
@@ -371,15 +373,27 @@ def _coerce_ai(ai: Any):
     return AIMessage(content=text, tool_calls=calls), None
 
 
+# The local Ollama runner sometimes dies on the first request after the model is loaded
+# ("llama-server process has terminated"). Ollama restarts it, so ONE retry is enough.
+_RUNNER_DIED_MARKERS = ("process has terminated", "unexpectedly stopped", "runner process")
+
+
 def _call_llm(runnable, messages):
     """-> (AIMessage, None) | (None, ("malformed" | "llm_error", detail)). Never raises."""
-    try:
-        raw = runnable.invoke(messages)
-    except Exception as e:  # provider error, rate limit, bad generation ...
-        detail = f"{type(e).__name__}: {str(e)[:200]}"
-        if any(m in str(e).lower() for m in _MALFORMED_MARKERS):
-            return None, ("malformed", detail)
-        return None, ("llm_error", detail)
+    raw = None
+    for attempt in (1, 2):
+        try:
+            raw = runnable.invoke(messages)
+            break
+        except Exception as e:  # provider error, rate limit, bad generation ...
+            detail = f"{type(e).__name__}: {str(e)[:200]}"
+            if any(m in str(e).lower() for m in _MALFORMED_MARKERS):
+                return None, ("malformed", detail)
+            if attempt == 1 and any(m in str(e).lower() for m in _RUNNER_DIED_MARKERS):
+                log.warning("local model runner died, retrying once: %s", detail)
+                time.sleep(3)
+                continue
+            return None, ("llm_error", detail)
     ai, reason = _coerce_ai(raw)
     if reason:
         return None, ("malformed", reason)

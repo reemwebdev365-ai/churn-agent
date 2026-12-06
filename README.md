@@ -1,138 +1,105 @@
-# Customer Churn Retention Agent
-
-LangGraph agent with three tools: ML (churn prediction), ChromaDB (retention docs), Neo4j (segments/offers graph).
-The single source of truth for segments, plans, offers and allowed values is `shared/rules.py`.
-
-## Setup (TODO: Reem completes before delivery)
-1. `python -m venv .venv && source .venv/bin/activate`
-2. `pip install -r requirements.txt`
-3. `cp .env.example .env` and fill in `GROQ_API_KEY`
-4. Download Telco Customer Churn from Kaggle to `data/telco.csv`
-5. `docker compose up -d` (Neo4j)
-
-## Build artifacts
-- `python -m scripts.train_model`
-- `python -m scripts.build_vector_db`
-- `python -m scripts.setup_neo4j`
-
-## Run
-- `python -m src.main`
-
-## Test
-- `pytest`
-
 # Telecom Customer Churn & Retention Agent
 
-An AI-powered retention assistant built with **LangGraph** that predicts telecom customer churn, queries business eligibility rules from a **Neo4j** knowledge graph, retrieves retention offer details and communication guidelines from **ChromaDB**, and recommends tailored retention actions in English and Arabic.
+An LLM-powered agent built with **LangGraph** that decides on its own which of three independent tools to call, checks their results and gives a grounded answer (English or Arabic):
 
-# Telecom Customer Churn & Retention Agent
+| Tool | Technology | What it does |
+|---|---|---|
+| `predict_churn` | scikit-learn model (`models/churn_model.joblib`) | churn probability, risk level, top factors, segments, plan, eligible offers |
+| `search_retention_docs` | ChromaDB + SentenceTransformers | semantic search over the retention policy documents in `data/policies/` |
+| `query_graph` | Neo4j | segments, plans, offers and their eligibility conditions |
 
-An AI-powered retention assistant built with **LangGraph** that predicts telecom customer churn, queries business eligibility rules from a **Neo4j** knowledge graph, retrieves retention offer details and communication guidelines from **ChromaDB**, and recommends tailored retention actions in English and Arabic.
+Model accuracy is not the goal of the project; the agent behaviour is.
 
-## System Architecture
+![Architecture](docs/architecture.png)
 
-```text
-User Query (CLI)
-      │
-      ▼
-┌───────────────────────────────────────────────────────┐
-│              LangGraph Agent Loop (<= 5 iters)        │
-│   START ──► node_llm ──(tool_call)──► node_tool       │
-│                │                          │           │
-│                └──(ask_user / final)──► END           │
-└───────┬─────────────────────┬──────────────────┬──────┘
-        │                     │                  │
-        ▼                     ▼                  ▼
-  predict_churn          query_graph     search_retention_docs
- (ML Classifier)        (Neo4j Graph)     (ChromaDB RAG)
+## How the agent works
+
+- **State:** `messages`, `iteration`, `tool_results` (+ failed calls, remembered customer features for what-if questions).
+- **Nodes:** `node_llm` (one LLM call = one iteration, chooses `tool_call` / `ask_user` / `final_answer`) and `node_tool` (runs the tools, never crashes).
+- **Conditional edge:** continue to `node_tool`, or stop.
+- **Limit:** at most **5 iterations**; the 5th is always a final answer without tools that reports what was found and what is still unresolved.
+- **Missing input:** if a required field is missing (`tenure`, `Contract`, `MonthlyCharges`, `InternetService`, `PaymentMethod`) the agent asks for all of them in one question and does not call `predict_churn`.
+- **Errors:** invalid input or a failing tool returns a structured error; the agent never repeats the same failing call and reports what it could not retrieve.
+- **Grounding:** probabilities, offers and conditions are taken only from tool results. Out-of-scope questions get a polite refusal.
+- **Logging:** every iteration (action, tool name, tool input, tool output) is written to `logs/agent_<timestamp>.jsonl` by `src/logger.py` and printed to the console.
+
+## Project structure
+
+```
+src/agent_graph.py    LangGraph agent (state, nodes, routing, guards)
+src/agent_tools.py    the 3 tools wrapped for the agent (USE_MOCK switch)
+src/tools/            real tools: ml_tool.py, vector_tool.py, graph_tool.py
+src/mock_tools.py     mock tools used by the unit tests
+src/prompts.py        system prompt
+src/logger.py         iteration logger        src/main.py   interactive CLI
+shared/rules.py       single source of truth: segments, plans, offers, allowed values
+scripts/              train_model.py, build_vector_db.py, setup_neo4j.py
+data/policies/        retention policy documents (input of ChromaDB)
+models/               saved model          chroma_db/   vector store (built by script)
+tests/                unit + integration tests     test_logs/   logs of the test scenarios
 ```
 
-### Core Tools
-1. **`predict_churn` (ML Model):** Predicts churn probability, risk level (`Low` / `Medium` / `High`), customer segments, plan tier, and top risk factors. Supports follow-up *what-if* simulations within the same session.
-2. **`query_graph` (Neo4j Knowledge Graph):** Retrieves plan-specific offers, eligibility conditions, and customer segment relationships.
-3. **`search_retention_docs` (ChromaDB Vector Search):** Searches retention strategy policies, offer descriptions, and customer communication guidelines (`SentenceTransformers` embeddings).
+## Setup (Windows)
 
----
+```bat
+python -m venv .venv
+.venv\Scripts\activate
+python -m pip install -r requirements.txt
+copy .env.example .env
+```
 
-## Setup & Installation
+Then edit `.env` (see the two modes below). Never commit `.env`.
 
-1. **Create and activate the virtual environment:**
-   ```bash
-   python -m venv .venv
-   # Windows:
-   .venv\Scripts\activate
-   ```
+**Build the artifacts** (the trained model is already in `models/`; `chroma_db/` and the graph must be built once):
 
-2. **Install dependencies:**
-   ```bash
-   python -m pip install -r requirements.txt
-   ```
+```bat
+python -m scripts.build_vector_db
+python -m scripts.setup_neo4j
+```
 
-3. **Build artifacts (if running from scratch):**
-   ```bash
-   python -m scripts.train_model
-   python -m scripts.build_vector_db
-   python -m scripts.setup_neo4j
-   ```
+Optional: retrain the model with `python -m scripts.train_model` (needs the Kaggle *Telco Customer Churn* CSV saved as `data/telco.csv`).
 
-4. **Configure environment variables:**
-   Copy `.env.example` to `.env` and fill in your credentials:
-   ```bash
-   copy .env.example .env
-   ```
+**Neo4j:** start a local database in **Neo4j Desktop** (status `RUNNING`) with the user/password from `.env`, or run `docker compose up -d`. Default bolt address: `bolt://127.0.0.1:7687`.
 
----
+## Running modes (`.env`)
 
-## Running Modes
-
-### Mode A: Online Mode (Groq — Recommended when internet is available)
-In `.env`:
+**Online (Groq):**
 ```env
 LLM_PROVIDER=groq
-GROQ_API_KEY=your_actual_groq_key
+GROQ_API_KEY=your_key
 LLM_MODEL=openai/gpt-oss-120b
 USE_MOCK=false
 NEO4J_URI=bolt://127.0.0.1:7687
 NEO4J_USER=neo4j
-NEO4J_PASSWORD=your_neo4j_password
+NEO4J_PASSWORD=your_password
 ```
 
-### Mode B: Offline Demo Mode (Ollama — Zero internet required)
-1. Ensure **Ollama** is running locally and pull the model once:
-   ```bash
-   ollama pull qwen2.5:7b
-   ```
-2. Ensure **Neo4j Desktop** database instance is started (`RUNNING`).
-3. In `.env`:
-   ```env
-   LLM_PROVIDER=ollama
-   OLLAMA_MODEL=qwen2.5:7b
-   USE_MOCK=false
-   NEO4J_URI=bolt://127.0.0.1:7687
-   NEO4J_USER=neo4j
-   NEO4J_PASSWORD=your_neo4j_password
-   ```
+**Offline demo (Ollama, no internet):** install Ollama, run `ollama pull qwen2.5:7b` once, start Neo4j, then:
+```env
+LLM_PROVIDER=ollama
+OLLAMA_MODEL=qwen2.5:7b
+USE_MOCK=false
+```
+Small local models are unreliable at choosing tools, so in this mode the code runs the tools in a fixed order after the first step (`predict_churn` -> `query_graph` -> `search_retention_docs`) and the local model only writes the recommendation. Facts (probability, factors, offers, conditions) are printed by code straight from the tool results. Set `OLLAMA_GUIDED=0` to turn this off.
 
----
+`USE_MOCK=true` replaces the three tools with mocks (used by the tests, no database needed).
 
-## Usage
+## Run
 
-### Start the Interactive CLI
-```bash
+```bat
 python -m src.main
 ```
+Commands inside the CLI: `new` = new customer session, `exit` = quit.
 
-### Example Prompts
-- **Full Churn & Offer Analysis:**
-  > `Customer: tenure 5 months, Month-to-month contract, 85 monthly charges, Fiber optic, Electronic check. Will they churn and what offer do you recommend?`
-- **What-If Simulation (follow-up in same session):**
-  > `What if this customer had a Two year contract instead?`
-- **Arabic Support:**
-  > `عميل مدته 5 شهور، عقده شهري، فاتورته 85، الإنترنت Fiber optic، وبيدفع Electronic check. هل هيسيب الشركة وإيه العرض المناسب؟`
-- **Retention Communication Policy:**
-  > `How should I talk to a customer when I present a retention offer?`
+Example prompts:
+- `Customer: tenure 5 months, Month-to-month contract, 85 monthly charges, Fiber optic, Electronic check. Will they churn and what offer do you recommend?`
+- `What if this customer had a Two year contract instead?` (same session)
+- `عميل مدته 5 شهور، عقده شهري، فاتورته 85، الإنترنت Fiber optic، وبيدفع Electronic check. هل هيسيب الشركة وإيه العرض المناسب؟`
+- `How should I talk to a customer when I present a retention offer?` (policy only, no customer data)
 
-### Run Automated Tests
-```bash
+## Tests
+
+```bat
 python -m pytest -q
 ```
+The tests cover each tool independently (`test_ml_tool.py`, `test_vector_tool.py`, `test_graph_tool.py`) and the agent with a scripted fake LLM (`test_agent_graph.py`, `test_agent_real_tools.py`, ...). Logs of the agent scenarios are in `test_logs/`.

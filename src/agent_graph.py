@@ -245,6 +245,76 @@ def _normalize_predict_args(args) -> dict:
     return args
 
 
+# ---- guard: the model must not silently CHANGE a value the user wrote (e.g. a "Weekly"
+# contract sent to predict_churn as "Month-to-month"). Every categorical value sent to
+# predict_churn must be supported by what the user actually wrote (English messages only).
+def _extract_partial(text: str) -> dict:
+    """Regex reading of the categorical fields (English synonyms + a few Arabic ones)."""
+    t = (text or "").lower()
+    f = {}
+    if re.search(r"month[\s-]*to[\s-]*month|monthly\s+(?:contract|plan|basis)|شهري|شهر بشهر", t):
+        f["Contract"] = "Month-to-month"
+    elif re.search(r"two[\s-]*years?|2[\s-]*years?|سنتين", t):
+        f["Contract"] = "Two year"
+    elif re.search(r"one[\s-]*years?|1[\s-]*years?|annual|yearly|سنة واحدة|عقد سنة|سنوي", t):
+        f["Contract"] = "One year"
+    if re.search(r"fib(?:er|re)|فايبر|فيبر", t):
+        f["InternetService"] = "Fiber optic"
+    elif re.search(r"\bdsl\b|دي ?اس ?ال", t):
+        f["InternetService"] = "DSL"
+    elif re.search(r"no internet|without internet|بدون إنترنت|من غير انترنت", t):
+        f["InternetService"] = "No"
+    if re.search(r"electronic[\s-]*check|e-?check|إلكتروني|الكتروني", t):
+        f["PaymentMethod"] = "Electronic check"
+    elif re.search(r"mailed[\s-]*check", t):
+        f["PaymentMethod"] = "Mailed check"
+    elif re.search(r"bank[\s-]*transfer", t):
+        f["PaymentMethod"] = "Bank transfer (automatic)"
+    elif re.search(r"credit[\s-]*card|كريديت|بطاقة ائتمان", t):
+        f["PaymentMethod"] = "Credit card (automatic)"
+    return f
+
+
+def _norm(x) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(x).lower())
+
+
+def _unsupported_values(features, state) -> list:
+    """Fields whose value was not written by the user (nor already known for this customer)."""
+    if not isinstance(features, dict):
+        return []
+    said = " ".join(_text(m.content) for m in state["messages"] if isinstance(m, HumanMessage))
+    if _is_arabic(said):
+        return []                       # Arabic wording is too free to check safely
+    seen = _extract_partial(said)
+    known = state.get("customer_features") or {}
+    # only when the user DID talk about the field (so a message that never mentions it,
+    # e.g. a what-if that reuses old values, is left alone)
+    topic = {"Contract": r"contract", "InternetService": r"internet|fib(?:er|re)|\bdsl\b",
+             "PaymentMethod": r"payment|pays?\b|paying|check|cheque|card|transfer"}
+    low = said.lower()
+    bad = []
+    for field in ("Contract", "InternetService", "PaymentMethod"):
+        v = features.get(field)
+        if v is None or v == "" or known.get(field) == v:
+            continue
+        if not re.search(topic[field], low):
+            continue
+        if _norm(v) in _norm(said) or seen.get(field) == v:
+            continue
+        bad.append(field)
+    return bad
+
+
+def _ask_unsupported(bad: list, arabic: bool) -> str:
+    lines = "\n".join(f"- {f}: {' / '.join(ALLOWED[f])}" for f in bad)
+    if arabic:
+        return ("القيم دي في رسالتك مش واضحة أو مش من القيم المسموحة، فمشغّلتش التوقع:\n"
+                f"{lines}\nابعتها تاني بإحدى القيم المسموحة.")
+    return ("I could not match these values in your message with the allowed ones, so I did "
+            f"not run the prediction:\n{lines}\nPlease resend them using one of the allowed values.")
+
+
 def _ask_question(missing: list, arabic: bool) -> str:
     lines = "\n".join(f"- {_field_hint(f)}" for f in missing)
     if arabic:
@@ -319,7 +389,7 @@ def _call_llm(runnable, messages):
 _LOCAL_MODEL_HINT = """
 
 LOCAL MODEL REMINDERS:
-- Out-of-scope questions (geography, math, coding, general trivia unrelated to telecom churn/retention): DO NOT answer the question at all (never give the fact first). Reply ONLY with a polite refusal stating you only handle customer churn prediction, retention offers, and retention policies.
+- Out-of-scope questions (geography, math, coding, general trivia unrelated to telecom churn/retention): DO NOT answer the question at all (never give the fact first). Reply ONLY with a polite refusal stating you only handle customer churn prediction, retention offers, and retention policies (in Arabic, reply ONLY with: "عذراً، هذا السؤال خارج نطاق عملي. أستطيع المساعدة فقط في توقع مغادرة العملاء وعروض وسياسات الاحتفاظ بهم.").
 - General policy, offer rules, or customer communication questions (when NO specific customer is mentioned): call search_retention_docs immediately; do NOT ask for customer details.
 - Arabic customer messages: extract the English schema values directly and call predict_churn immediately without asking again:
   * "مدته X شهور" / "مدة X" -> tenure: X (integer)
@@ -669,12 +739,18 @@ def build_graph(llm):
                                        ACTION_ASK_USER,
                                        reasoning=f"missing required fields: {missing}",
                                        extra=extra)
+                    bad = _unsupported_values(tc["args"].get("features", {}), state)
+                    if bad:
+                        return _finish(state, iteration, _ask_unsupported(bad, arabic),
+                                       ACTION_ASK_USER,
+                                       reasoning=f"values not supported by the user message: {bad}",
+                                       extra=extra)
             return {"messages": [ai], "iteration": iteration, "action": ACTION_TOOL_CALL, **extra}
 
         text = _text(ai.content).strip()
         if _guided_enabled() and not _ok_results(state):
             low = text.lower().lstrip()
-            if ("not related to customer churn" in low or "out of scope" in low) and not low.startswith(("i'm sorry", "sorry", "i cannot", "i can only", "عذراً", "آسف")):
+            if re.search(r"[\u4e00-\u9fff]", text) or (("not related to customer churn" in low or "out of scope" in low) and not low.startswith(("i'm sorry", "sorry", "i cannot", "i can only", "عذراً", "آسف"))):
                 text = ("عذراً، هذا السؤال خارج نطاق عملي. أستطيع المساعدة فقط في توقع مغادرة العملاء وعروض وسياسات الاحتفاظ بهم."
                         if arabic else
                         "I'm sorry, that question is out of scope. I can only help with customer churn prediction, retention offers, and retention policies.")

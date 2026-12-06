@@ -12,7 +12,7 @@ if str(ROOT) not in sys.path:
 
 load_dotenv(ROOT / ".env")
 
-from src.agent_graph import (DEFAULT_MODEL, DEFAULT_OLLAMA_MODEL, new_session,
+from src.agent_graph import (DEFAULT_MODEL, DEFAULT_OLLAMA_MODEL, get_llm, new_session,
                              run_agent)
 
 
@@ -33,8 +33,20 @@ def _banner() -> None:
     print("=" * 72)
 
 
+def _warm_up() -> None:
+    """Load the local model BEFORE the first question (the first load is slow and can fail)."""
+    if os.getenv("LLM_PROVIDER", "groq").strip().lower() != "ollama":
+        return
+    print("  Loading the local model (the first load can take a minute)...")
+    try:
+        get_llm().invoke("hi")
+    except Exception as e:  # not fatal: the agent retries on the first question
+        print(f"  (warm-up failed: {type(e).__name__}; it will be retried on the first question)")
+
+
 def main() -> None:
     _banner()
+    _warm_up()
     session = new_session()
 
     while True:

@@ -16,6 +16,12 @@ from src import agent_tools  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
+def _force_groq_provider(monkeypatch):
+    """A developer's .env may say LLM_PROVIDER=ollama; the tests must not depend on that."""
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_logging(tmp_path, monkeypatch):
     monkeypatch.setattr(agent_graph, "ROOT", tmp_path)
     monkeypatch.delenv("MOCK_GRAPH_DOWN", raising=False)

@@ -1,0 +1,2 @@
+# Install the existing project requirements first, then install this UI dependency.
+streamlit>=1.40,<2.0

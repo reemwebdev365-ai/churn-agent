@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#302b70" />
+  <title>Customer Churn Retention Agent</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Cairo:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}" />
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 100 100"><path d="M14 72 L35 51 L49 61 L79 25"/><path d="M64 25h15v15"/><rect x="17" y="62" width="12" height="19" rx="5"/><rect x="36" y="48" width="12" height="33" rx="5"/><rect x="55" y="38" width="12" height="43" rx="5"/><rect x="74" y="18" width="12" height="63" rx="5"/><circle cx="27" cy="88" r="7"/><circle cx="47" cy="88" r="7"/><circle cx="67" cy="88" r="7"/></svg>
+    </div>
+    <h1 class="brand-title">Customer Churn<br>Retention Agent</h1>
+    <p class="brand-tagline">Smarter Retention.<br>Stronger Growth.</p>
+    <div class="side-divider"></div>
+    <nav class="nav-list">
+      <button class="nav-item active" id="newChatBtn"><span class="nav-icon">☏</span>New Chat</button>
+      <button class="nav-item" id="historyBtn"><span class="nav-icon">◷</span>Chat History</button>
+      <button class="nav-item" id="aboutBtn"><span class="nav-icon">ⓘ</span>About</button>
+    </nav>
+    <div class="sidebar-footer">Keep your customers.<br>Grow your business. ♡</div>
+  </aside>
+
+  <main class="main-area">
+    <header class="topbar">
+      <div class="online-pill"><span class="online-dot"></span>Online</div>
+      <div class="cap-icon" title="Student project" aria-label="Student project">🎓</div>
+    </header>
+
+    <section class="chat-panel">
+      <div class="chat-heading">
+        <div class="heading-icon">•••</div>
+        <div>
+          <h2>Chat with the Churn Agent</h2>
+          <p>Ask anything about customer churn, retention strategies, or get personalized insights...</p>
+        </div>
+      </div>
+      <div class="messages" id="messages" aria-live="polite">
+        <div class="welcome-state" id="welcomeState">
+          <div class="welcome-bubble">✦</div>
+          <h3>Welcome to your Retention Assistant</h3>
+          <p>Ask about churn risk, eligible offers, or customer retention policies.</p>
+        </div>
+      </div>
+    </section>
+
+    <form class="composer" id="chatForm">
+      <button class="attach-btn" type="button" title="Attachment" aria-label="Attachment">⌁</button>
+      <textarea id="messageInput" rows="1" placeholder="Type your message..." aria-label="Type your message"></textarea>
+      <button class="send-btn" id="sendBtn" type="submit" aria-label="Send message"><svg viewBox="0 0 24 24"><path d="M3 11.5 21 3l-6.8 18-3.1-7.1L3 11.5Z"/><path d="m11.1 13.9 4.6-4.6"/></svg></button>
+    </form>
+    <div class="toast" id="toast" role="status"></div>
+  </main>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
